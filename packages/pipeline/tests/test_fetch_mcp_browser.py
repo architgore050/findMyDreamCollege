@@ -58,6 +58,9 @@ class FakeSession:
         self.max_active = 0
         self._mutex = threading.Lock()
 
+    def start(self) -> None:
+        return None
+
     def call_tool(self, name: str, arguments: dict | None = None) -> ToolAnswer:
         with self._mutex:
             self._active += 1
@@ -157,27 +160,59 @@ def make_fetcher(session: FakeSession, **kwargs) -> PlaywrightMCPFetcher:
 # ------------------------------------------------------------------- defaults + tier name
 
 
-def test_default_command_and_args_are_vanilla_playwright_mcp(
+def test_default_command_and_args_are_vanilla_playwright_mcp_headless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fmd.fetch import mcp_browser
 
     monkeypatch.delenv("FMD_BROWSER_MCP_COMMAND", raising=False)
     monkeypatch.delenv("FMD_BROWSER_MCP_ARGS", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_MCP_HEADLESS", raising=False)
     fetcher = PlaywrightMCPFetcher(session_factory=lambda: FakeSession([]))
     assert fetcher._command == "npx"
-    assert fetcher._args == ["-y", "@playwright/mcp@0.0.86"]  # pinned, never @latest (CR-55)
+    # Pinned (never @latest, CR-55) and unconditionally headless+isolated:
+    # upstream @playwright/mcp@0.0.86 is headed by default and opens windows
+    # on any host with a display.
+    assert fetcher._args == ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
     assert mcp_browser.TIER_MCP_BROWSER == "playwright_mcp"
     assert TIER_MCP_BROWSER == "playwright_mcp"
     assert fetcher.name == "playwright_mcp"
 
 
-def test_command_and_args_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_headless_cannot_be_disabled_by_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FMD_BROWSER_MCP_COMMAND", "/opt/node/bin/npx")
-    monkeypatch.setenv("FMD_BROWSER_MCP_ARGS", "@playwright/mcp@0.0.86 --headless")
+    monkeypatch.setenv("FMD_BROWSER_MCP_ARGS", "-y @playwright/mcp@0.0.86")
+    monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
+    monkeypatch.setenv("DISPLAY", ":1")
     fetcher = PlaywrightMCPFetcher(session_factory=lambda: FakeSession([]))
     assert fetcher._command == "/opt/node/bin/npx"
-    assert fetcher._args == ["@playwright/mcp@0.0.86", "--headless"]
+    assert "--headless" in fetcher._args
+    assert fetcher._args == ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
+
+
+def test_spawned_session_always_gets_headless_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fmd.fetch import mcp_browser
+
+    captured: dict[str, object] = {}
+
+    class _SpySession:
+        def __init__(self, *, command: str, args: list[str], call_timeout_s: float) -> None:
+            captured["command"] = command
+            captured["args"] = list(args)
+            captured["call_timeout_s"] = call_timeout_s
+
+        def start(self) -> None:
+            return None
+
+    monkeypatch.setattr(mcp_browser, "RealMcpSession", _SpySession)
+    monkeypatch.setenv("FMD_BROWSER_MCP_ARGS", "-y @playwright/mcp@0.0.86")
+    monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
+    fetcher = PlaywrightMCPFetcher()
+    session = fetcher._get_session()
+    assert session is not None
+    assert captured["args"] == ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
 
 
 # ------------------------------------------------------------------- call order + shape
@@ -641,9 +676,9 @@ def test_stdio_fake_server_roundtrip_proves_the_spawn_wire_path() -> None:
     pytest.importorskip("mcp", reason="the official mcp SDK (crawl extra) is not installed")
     url = "https://college.ac.in/fake"
     fetcher = PlaywrightMCPFetcher(
-        command=sys.executable,
-        args=[str(FAKE_SERVER)],
-        call_timeout_s=30.0,
+        session_factory=lambda: RealMcpSession(
+            command=sys.executable, args=[str(FAKE_SERVER)], call_timeout_s=30.0
+        )
     )
     try:
         # The fake's 2xx navigate has no status line, exactly like upstream;
@@ -666,7 +701,9 @@ def test_stdio_fake_server_navigate_error_surfaces(monkeypatch: pytest.MonkeyPat
     pytest.importorskip("mcp", reason="the official mcp SDK (crawl extra) is not installed")
     monkeypatch.setenv("PLAYWRIGHT_MCP_FAKE_NAV_ERROR", "net::ERR_CONNECTION_REFUSED")
     fetcher = PlaywrightMCPFetcher(
-        command=sys.executable, args=[str(FAKE_SERVER)], call_timeout_s=30.0
+        session_factory=lambda: RealMcpSession(
+            command=sys.executable, args=[str(FAKE_SERVER)], call_timeout_s=30.0
+        )
     )
     try:
         with pytest.raises(BrowserNavigationError, match="browser_navigate refused"):
@@ -685,12 +722,14 @@ def test_real_session_refuses_a_missing_command_directly() -> None:
 # ------------------------------------------------------------------- env passthrough
 
 
-def test_passthrough_env_forwards_playwright_vars_and_display_vars(
+def test_passthrough_env_forwards_playwright_vars_without_headless_or_display(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Headless is fixed by the canonical CLI args: no second on/off knob
+    (no PLAYWRIGHT_MCP_HEADLESS forwarding) and no headed display plumbing."""
     from fmd.fetch.mcp_browser import _passthrough_env
 
-    monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "1")
+    monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
     monkeypatch.setenv("PLAYWRIGHT_MCP_USER_AGENT", "fmd-bot/1.0 (+contact)")
     monkeypatch.setenv("STEALTHFOX_HEADLESS", "0")
     monkeypatch.setenv("STEALTHFOX_SEED", "abc123")
@@ -703,36 +742,15 @@ def test_passthrough_env_forwards_playwright_vars_and_display_vars(
 
     env = _passthrough_env()
 
-    assert env["PLAYWRIGHT_MCP_HEADLESS"] == "1"
+    assert "PLAYWRIGHT_MCP_HEADLESS" not in env
     assert env["PLAYWRIGHT_MCP_USER_AGENT"] == "fmd-bot/1.0 (+contact)"
     # Stealth vars are ignored for this tier.
     assert "STEALTHFOX_HEADLESS" not in env
     assert "STEALTHFOX_SEED" not in env
     assert "INVISIBLE_MCP_HOME" not in env
-    assert env["DISPLAY"] == ":1"
-    assert env["XAUTHORITY"] == "/run/x/.Xauthority"
-    assert env["WAYLAND_DISPLAY"] == "wayland-0"
-    assert env["XDG_RUNTIME_DIR"] == "/run/user/1000"
-    assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
-
-
-def test_passthrough_env_drops_unset_and_empty_display_vars(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from fmd.fetch.mcp_browser import _passthrough_env
-
-    for name in (
-        "DISPLAY",
-        "XAUTHORITY",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("DISPLAY", "")
-
-    env = _passthrough_env()
-
+    # Display plumbing existed only for a headed browser.
     assert "DISPLAY" not in env
     assert "XAUTHORITY" not in env
     assert "WAYLAND_DISPLAY" not in env
+    assert "XDG_RUNTIME_DIR" not in env
+    assert "DBUS_SESSION_BUS_ADDRESS" not in env

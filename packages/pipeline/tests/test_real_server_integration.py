@@ -98,12 +98,9 @@ class _Origin:
 
 
 def _real_fetcher() -> PlaywrightMCPFetcher:
-    # Headless + isolated are explicit test overrides; the pinned version
-    # mirrors the production default in fmd.fetch.mcp_browser (never @latest).
-    return PlaywrightMCPFetcher(
-        args=["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"],
-        call_timeout_s=300.0,
-    )
+    # Delegate to the canonical pinned, always-headless args in
+    # fmd.fetch.mcp_browser (one launch path, never a duplicate arg list).
+    return PlaywrightMCPFetcher(call_timeout_s=300.0)
 
 
 @pytest.mark.skipif(not _flag("FMD_MCP_INTEGRATION"), reason="opt-in: set FMD_MCP_INTEGRATION=1")
