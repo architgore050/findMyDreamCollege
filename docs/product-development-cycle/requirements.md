@@ -67,15 +67,17 @@ A stage is good enough when the next stage can trust it as sole supplier:
   2244/1860 s vs bars 751/1280 s): W=8 was unreachable with only 3–4 due
   domains and one domain's serialized queue dominated the span. It is retired,
   not relaxed.
-- Measurement QN: per-domain exhaustion ledger (admitted domains,
-  due/attempted/stored/not_modified/accounted URLs, coded non-accounted
-  reasons, exhausted flag) and `distinct_domains_exhausted` against the rung
-  cap; `metadata.drain{budget,attempted,done_*}`,
-  `metadata.admission{bound,queued_at_start,deferred_by_cap}`,
-  `metadata.frontier{*}`, `drain.concurrency{peak_running}`,
-  `scrape-failures` log; diagnostics `URL/s`, `E[T]`, fetched MB/s,
-  `max_d ΣT_d` from fetch completions. QL: manual sample of 20 fetched docs
-  (right institution, bytes match URL kind, robots decision sane).
+- Measurement QN: `metadata.domain_exhaustion_config{enabled,max_domains_per_run}`
+  and `metadata.domain_exhaustion{enabled,active_domain,domains_exhausted,
+  domains_remaining,domain_cap,active_domain_deferred_by_cap,exhausted_domains,
+  domains_remaining_by_domain,per_domain}` where `per_domain[domain]` carries
+  `{due,attempted,stored,failed,cooldown,deferred_by_cap,status}` — compare
+  `domains_exhausted` / `domain_cap` against the rung cap;
+  `metadata.drain{budget,attempted,done_*,concurrency{peak_running}}`,
+  `metadata.admission{bound,queued_at_start,deferred_by_cap,deferred_streams}`,
+  `metadata.frontier{*}`, `scrape-failures` log; diagnostics `URL/s`, `E[T]`,
+  fetched MB/s, `max_d ΣT_d` from fetch completions. QL: manual sample of 20
+  fetched docs (right institution, bytes match URL kind, robots decision sane).
 
 ### ingest (contributes: identity universe)
 - 100% of inventory docs scanned → ingested / dedupe-alias /

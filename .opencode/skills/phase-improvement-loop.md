@@ -318,7 +318,8 @@ Do not call a phase clean or move to the next scale until all of these hold:
   `FMD_CRAWL_MAX_DOMAINS`), each captured exhaustively depth-first before the
   next domain is admitted — ~10–20× the small rung's documents, not a URL/s bar
   or a batch multiplier. Report effective work and cache-hit/no-op share by
-  stratum, plus per-domain exhaustion accounting. Report wall, memory, VRAM,
+  stratum, plus `metadata.domain_exhaustion` (`domains_exhausted`,
+  `domain_cap`, `per_domain`). Report wall, memory, VRAM,
   `URL/s`, `E[T]`, fetched MB/s and `max_d ΣT_d` as diagnostics attached to the
   limits they justify, never as pass/fail gates.
 - Exercise resume/invalidation: a prompt/model/version bump and a mid-run kill;
