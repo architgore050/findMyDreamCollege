@@ -283,9 +283,13 @@ def test_standalone_verify_writes_pipeline_runs_row(monkeypatch, registry, capsy
         sink_seen.append(sink)
         return object()
 
+    class FakeClaims:
+        def count_unverified(self) -> int:
+            return 2
+
     monkeypatch.setattr("fmd.cli.load_registry", lambda config_dir: registry)
     monkeypatch.setattr("fmd.cli._database", lambda args: FakeDatabase())
-    monkeypatch.setattr("fmd.db.repositories.ClaimsRepo", lambda database: object())
+    monkeypatch.setattr("fmd.db.repositories.ClaimsRepo", lambda database: FakeClaims())
     monkeypatch.setattr("fmd.db.repositories.ExtractionsRepo", lambda database: object())
     monkeypatch.setattr("fmd.extract.pipeline.build_router", fake_build_router)
     monkeypatch.setattr("fmd.verify.Verifier", lambda **kwargs: object())
@@ -300,6 +304,8 @@ def test_standalone_verify_writes_pipeline_runs_row(monkeypatch, registry, capsy
     assert len(recorded) == 1
     assert recorded[0].stage == "verify"
     assert recorded[0].counts["verified"] == 1
+    assert recorded[0].counts["remaining"] == 2
+    assert recorded[0].metadata["verifier"]["remaining"] == 2
     # The router was built with an audit sink: standalone calls are audited.
     from fmd.db.repositories import LLMCallsRepo
 

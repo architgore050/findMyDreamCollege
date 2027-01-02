@@ -399,7 +399,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="second pass: judge unverified claims against their source window",
     )
     verify_parser.add_argument(
-        "--limit", type=int, default=500, help="maximum pending claims (default 500)"
+        "--limit",
+        type=int,
+        default=None,
+        help="maximum pending claims to consider (default: drain to the verify policy cap)",
     )
     verify_parser.add_argument(
         "--mock",
@@ -1897,7 +1900,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 None if args.mock else _local_serve_phase(registry, "verify", stage="verify")
             ),
         )
-        record_summary(summary, run)
+        # The pending remainder is measured from the same queue predicate the
+        # runner drained, so a cap-truncated backlog is reported, never hidden.
+        record_summary(summary, run, remaining=claims.count_unverified())
         # Standalone capture (Fix 5): one best-effort pipeline_runs row via
         # the SQL ledger, mirroring extract/acquire — before the DB closes,
         # and never masking the run verdict.

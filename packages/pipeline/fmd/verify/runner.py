@@ -22,10 +22,32 @@ from dataclasses import replace
 from typing import Any
 
 from fmd.llm.serving import ServerPhase
+from fmd.verify.policy import VerifyPolicy
 from fmd.verify.types import VerificationDecision, VerificationRun
 from fmd.verify.verifier import Verifier
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_queue_limit(limit: int | None, policy: Any) -> int | None:
+    """Resolve the pending-claim intake from the CLI override or verify policy.
+
+    ``limit=None`` (the default) drains up to ``policy.max_claims_per_run`` —
+    the same ``config/models.yaml:profiles.verify`` cap the verifier itself
+    enforces — instead of a second hardcoded queue cap that silently truncates
+    a larger backlog. A non-positive policy cap means uncapped (``None``: no
+    LIMIT clause). A caller that supplies ``limit`` explicitly bounds intake
+    to that value while the policy caps how many claims the verifier judges.
+    """
+    if limit is not None:
+        return limit
+    cap = getattr(policy, "max_claims_per_run", None)
+    if cap is None:
+        # A verifier stub without a policy still drains under the policy's
+        # declared default cap, never an invented 500.
+        cap = VerifyPolicy().max_claims_per_run
+    cap = int(cap)
+    return cap if cap > 0 else None
 
 
 def verify_pending(
@@ -33,11 +55,16 @@ def verify_pending(
     claims: Any,
     extractions: Any,
     verifier: Verifier,
-    limit: int = 500,
+    limit: int | None = None,
     server_phase: ServerPhase | None = None,
     progress_every: int | None = None,
 ) -> VerificationRun:
     """Drain the unverified claims, owning the local text model when needed.
+
+    ``limit=None`` (default) takes the queue cap from the verify policy via
+    :func:`resolve_queue_limit`; an explicit ``limit`` overrides intake only.
+    Callers report the still-unverified remainder via ``record_summary``'s
+    ``remaining`` so a truncated backlog is never silent.
 
     ``server_phase`` is the text-model server window for a local provider: it
     is entered only when there is at least one pending claim (an empty queue
@@ -62,7 +89,8 @@ def verify_pending(
                 combined.swept,
                 threshold,
             )
-    pending = claims.list_unverified(limit=limit)
+    cap = resolve_queue_limit(limit, getattr(verifier, "policy", None))
+    pending = claims.list_unverified(limit=cap)
     verifier.start_run()
 
     grouped: dict[int, list[Any]] = {}
@@ -160,8 +188,12 @@ def verify_pending(
     return combined
 
 
-def record_summary(summary: Any, run: VerificationRun) -> None:
-    """Attach verified/unverified counts to a :class:`RunSummary`.
+def record_summary(summary: Any, run: VerificationRun, *, remaining: int | None = None) -> None:
+    """Attach verified/unverified counts and the pending remainder to a :class:`RunSummary`.
+
+    ``remaining`` is the count of still-unverified claims after the run (from
+    ``ClaimsRepo.count_unverified``), reported both as a top-level counter and
+    in verifier metadata; ``None`` means unmeasured (UNKNOWN), never a 0.
 
     Every decision becomes a QS-shaped outcome (verify-phase2 Fix 4):
     ``claims=1`` plus its ``verified`` / ``unverified`` /
@@ -181,11 +213,14 @@ def record_summary(summary: Any, run: VerificationRun) -> None:
     summary.bump("verifier_repairs", run.repairs)
     if counts.get("swept"):
         summary.bump("verifier_swept", counts["swept"])
+    if remaining is not None:
+        summary.counts["remaining"] = int(remaining)
     summary.metadata["verifier"] = {
         "estimated_cost_usd": round(run.estimated_cost_usd, 6),
         "budget_exhausted": run.budget_exhausted,
         "error": run.error,
         "swept": counts.get("swept", 0),
+        "remaining": None if remaining is None else int(remaining),
     }
     for decision in run.decisions:
         outcome = decision.as_dict()
@@ -231,4 +266,4 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
-__all__ = ["record_summary", "verify_pending"]
+__all__ = ["record_summary", "resolve_queue_limit", "verify_pending"]

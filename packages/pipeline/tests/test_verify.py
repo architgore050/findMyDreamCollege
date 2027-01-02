@@ -15,7 +15,7 @@ from fmd.verify.casefile import evaluate_fixture_dir, load_case, run_case
 from fmd.verify.metrics import verification_metrics
 from fmd.verify.policy import VerifyPolicy, cost_per_1k_claims
 from fmd.verify.prompts import PROMPTS_DIR, load_prompt, prompt_versions
-from fmd.verify.runner import verify_pending
+from fmd.verify.runner import record_summary, verify_pending
 from fmd.verify.schemas import VerdictBundle
 from fmd.verify.types import ClaimView, VerificationRun
 from fmd.verify.verifier import (
@@ -1741,16 +1741,116 @@ def test_local_provider_is_never_stopped_by_the_usd_cap() -> None:
     assert run.counts()["unverified"] == 0
 
 
-def test_committed_verify_profile_caps_a_full_backlog() -> None:
-    """The local verifier's claim cap must not truncate a normal backlog."""
-    from fmd.config import load_registry
-    from fmd.paths import resolve_config_dir
+def test_verify_drains_a_600_claim_backlog_under_the_policy_intake(registry, pg_url) -> None:
+    """A 600-claim backlog drains completely with the default queue intake.
 
-    policy = VerifyPolicy.load(load_registry(resolve_config_dir(), env={}).models)
+    The defect: CLI/runner/repository hardcoded a 500-claim intake while
+    ``config/models.yaml:profiles.verify.max_claims_per_run`` allowed 10,000,
+    so 100 of 600 claims silently stayed unverified. Intake must be derived
+    from the policy cap and ``remaining`` must measure the true backlog left.
+    """
+    import uuid
+
+    import psycopg
+
+    from fmd.db import Database, run_migrations
+
+    policy = VerifyPolicy.load(registry.models)
     assert policy is not None
     assert policy.max_claims_per_run >= 10_000
     assert policy.provider == "local"
     assert policy.usd_cap == 0.0
+
+    # Own schema: ``remaining`` is a global queue count, so the shared session
+    # schema's leftovers from other tests must not pollute this backlog.
+    schema = "test_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=4)
+    run_migrations(database)
+    try:
+        _verify_backlog_drain_scenario(database, policy, registry)
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def _verify_backlog_drain_scenario(database: Any, policy: VerifyPolicy, registry: Any) -> None:
+    from fmd.db.repositories import (
+        ClaimCreate,
+        ClaimsRepo,
+        DocumentsRepo,
+        DocumentUpsert,
+        EntitiesRepo,
+        EntityCreate,
+        ExtractionCreate,
+        ExtractionsRepo,
+        SnapshotCreate,
+        SnapshotsRepo,
+    )
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+
+    entity = EntitiesRepo(database).create(
+        EntityCreate(kind="institution", canonical_name="Verify Backlog Institute")
+    )
+    document = DocumentsRepo(database).upsert(
+        DocumentUpsert(url="https://backlog.example.ac.in/fees", domain="backlog.example.ac.in")
+    )
+    snapshot = SnapshotsRepo(database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256="0" * 64,
+            bytes_path="/tmp/does-not-need-to-exist",
+            content_type="text/plain",
+        )
+    )
+    text = "Tuition fee 85000"
+    extraction = ExtractionsRepo(database).create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="fmd.extract",
+            text=text,
+            model="fixture-model",
+            prompt_version="curriculum@v11",
+        )
+    )
+    claims = ClaimsRepo(database)
+    for index in range(600):
+        claims.create(
+            ClaimCreate(
+                extraction_id=extraction.id,
+                entity_id=entity.id,
+                predicate=f"backlog.field_{index}",
+                value=index,
+                quote=text,
+                char_start=0,
+                char_end=len(text),
+            )
+        )
+    assert len(claims.list_unverified(limit=10_000)) == 600
+
+    verifier = Verifier(
+        router=ScriptedRouter(lambda keys, repair, _call: dict.fromkeys(keys, "supported")),
+        claims=claims,
+        policy=policy,
+        predicates=registry.predicates,
+    )
+    run = verify_pending(claims=claims, extractions=ExtractionsRepo(database), verifier=verifier)
+    remaining = len(claims.list_unverified(limit=10_000))
+
+    assert run.budget_exhausted is False
+    assert run.counts()["attempted"] == 600
+    assert run.counts()["supported"] == 600
+    assert run.counts()["unverified"] == 0
+    assert remaining == 0
+    assert claims.list_unverified() == []
+    assert claims.count_unverified() == 0
+
+    summary = RunSummary(run_id="verify-backlog", stage="verify", started_at=utcnow())
+    record_summary(summary, run, remaining=remaining)
+    assert summary.counts["remaining"] == 0
+    assert summary.metadata["verifier"]["remaining"] == 0
 
 
 def test_cost_per_1k_claims_is_config_driven() -> None:

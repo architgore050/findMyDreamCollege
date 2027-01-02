@@ -287,3 +287,98 @@ def test_verify_records_a_server_start_failure(capsys, monkeypatch) -> None:
     assert summary["ok"] is False
     assert summary["failures"][0]["stage"] == "verify.server"
     assert "no GGUF weights" in summary["failures"][0]["reason"]
+
+
+def test_verify_cli_default_drains_a_600_claim_backlog_and_reports_remaining(
+    capsys, monkeypatch, empty_database
+) -> None:
+    """Without --limit the CLI drains to the verify policy cap and prints remaining."""
+    import re
+
+    from fmd.cli import _build_parser, _cmd_verify
+    from fmd.config import load_registry
+    from fmd.db.repositories import (
+        ClaimCreate,
+        ClaimsRepo,
+        DocumentsRepo,
+        DocumentUpsert,
+        EntitiesRepo,
+        EntityCreate,
+        ExtractionCreate,
+        ExtractionsRepo,
+        SnapshotCreate,
+        SnapshotsRepo,
+    )
+    from fmd.verify.policy import VerifyPolicy
+
+    args = _build_parser().parse_args(["verify", "--mock"])
+    assert args.limit is None
+    policy = VerifyPolicy.load(load_registry(CONFIG_DIR, env={}).models)
+    assert policy is not None
+    assert policy.max_claims_per_run >= 10_000
+
+    entity = EntitiesRepo(empty_database).create(
+        EntityCreate(kind="institution", canonical_name="Verify CLI Backlog Institute")
+    )
+    document = DocumentsRepo(empty_database).upsert(
+        DocumentUpsert(
+            url="https://cli-backlog.example.ac.in/fees", domain="cli-backlog.example.ac.in"
+        )
+    )
+    snapshot = SnapshotsRepo(empty_database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256="0" * 64,
+            bytes_path="/tmp/does-not-need-to-exist",
+            content_type="text/plain",
+        )
+    )
+    text = "Tuition fee 85000"
+    extraction = ExtractionsRepo(empty_database).create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="fmd.extract",
+            text=text,
+            model="fixture-model",
+            prompt_version="curriculum@v11",
+        )
+    )
+    claims = ClaimsRepo(empty_database)
+    for index in range(600):
+        claims.create(
+            ClaimCreate(
+                extraction_id=extraction.id,
+                entity_id=entity.id,
+                predicate=f"backlog.field_{index}",
+                value=index,
+                quote=text,
+                char_start=0,
+                char_end=len(text),
+            )
+        )
+    assert claims.count_unverified() == 600
+
+    class _AllSupportedRouter:
+        def call(self, purpose, schema, system, user, input_ref):
+            keys = re.findall(r'"key":\s*"([^"]+)"', user)
+            return schema.model_validate(
+                {
+                    "judgements": [
+                        {"key": key, "verdict": "supported", "reason": "scripted"} for key in keys
+                    ]
+                }
+            )
+
+    monkeypatch.setattr("fmd.cli._database", lambda _args: empty_database)
+    monkeypatch.setattr(
+        "fmd.extract.pipeline.build_router", lambda *_a, **_kw: _AllSupportedRouter()
+    )
+
+    code = _cmd_verify(args)
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["counts"]["considered"] == 600
+    assert summary["counts"]["verified"] == 600
+    assert summary["counts"]["unverified"] == 0
+    assert summary["counts"]["remaining"] == 0
+    assert summary["metadata"]["verifier"]["remaining"] == 0
