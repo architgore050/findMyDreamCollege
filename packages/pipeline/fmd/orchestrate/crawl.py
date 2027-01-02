@@ -740,18 +740,24 @@ class Crawler:
         ``--limit`` bounds what the drain may attempt (claim/fetch); the
         registry admission bound (``web_politeness.crawl.admission_max_queued``,
         decision record in config/acquire.yaml) bounds how deep discovery may
-        grow the queued frontier in one cycle. Unbounded discovery against a
-        bounded drain grew the queue every cycle (drained13ad: 2354-2605
-        enqueued/cycle vs 50 attempted; a later run enqueued 12,794 while
-        fetching 249, ~25k queued vs ~5k done), so past the bound refs are
-        deferred by priority instead of enqueued: high-priority refs (adapter
-        priority + registry URL priority > 0) are still admitted over the
-        bound, neutral/low refs are not. Deferral is never a silent drop -
-        every refused ref is counted as ``deferred_by_cap`` (summary count,
-        per-source outcome and ``metadata.admission``) - and the ref stays
-        behind its durable enumeration cursor (or, for a non-resumable
-        adapter, is re-offered by its next fetch) to be admitted in a later
-        cycle once the drain has lowered the depth. Source fairness at claim
+        grow the queued frontier in one cycle, and
+        ``web_politeness.crawl.admission_per_domain_cap`` (125 = ceil(1000/8))
+        reserves a per-registrable-domain share inside that bound so one bulk
+        source cannot starve the W-wide distinct-domain drain. Unbounded
+        discovery against a bounded drain grew the queue every cycle
+        (drained13ad: 2354-2605 enqueued/cycle vs 50 attempted; a later run
+        enqueued 12,794 while fetching 249, ~25k queued vs ~5k done), so past
+        the bound refs are deferred by priority instead of enqueued:
+        high-priority refs (adapter priority + registry URL priority > 0) are
+        still admitted over the bound, neutral/low refs are not unless both
+        their domain's reservation and the total bound have room. Deferral is
+        never a silent drop - every refused ref is counted as
+        ``deferred_by_cap`` (summary count, per-source outcome and
+        ``metadata.admission``) with its reason in
+        ``metadata.admission_deferred_reasons`` - and the ref stays behind its
+        durable enumeration cursor (or, for a non-resumable adapter, is
+        re-offered by its next fetch) to be admitted in a later cycle once the
+        drain has lowered the depth. Source fairness at claim
         time is unchanged: ``FrontierRepo.list_due`` rotates one source per
         round, so a bulk source cannot monopolise attempts just because it
         enqueued first.
